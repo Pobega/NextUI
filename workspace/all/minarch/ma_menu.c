@@ -363,6 +363,9 @@ static int OptionAchievements_showDetail(MenuList* list, int i) {
 		}
 		
 		PWR_update(&dirty, NULL, Menu_beforeSleep, Menu_afterSleep);
+		if (RA_Badges_consumeDirty()) {
+			dirty = 1;
+		}
 		
 		if (dirty) {
 			bool is_muted = RA_isAchievementMuted(ach->id);
@@ -730,6 +733,10 @@ static int OptionAchievements_openMenu(MenuList* list, int i) {
 			selected = 0;
 			start = 0;
 			filter_dirty = 1;
+		}
+
+		if (RA_Badges_consumeDirty()) {
+			dirty = 1;
 		}
 
 		if (dirty) {

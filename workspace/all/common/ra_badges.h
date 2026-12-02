@@ -18,6 +18,7 @@
 // Badge state
 typedef enum {
 	RA_BADGE_STATE_UNKNOWN,     // Badge not yet requested
+	RA_BADGE_STATE_QUEUED,      // Waiting in download queue
 	RA_BADGE_STATE_DOWNLOADING, // Download in progress
 	RA_BADGE_STATE_CACHED,      // Downloaded and cached locally
 	RA_BADGE_STATE_FAILED,      // Download failed
@@ -36,11 +37,17 @@ void RA_Badges_init(void);
 void RA_Badges_quit(void);
 
 /**
- * Clear the in-memory badge surface cache.
+ * Clear the in-memory badge surface cache and cancel any queued downloads.
  * Called when unloading a game to free memory.
  * Does not delete the on-disk cache.
  */
 void RA_Badges_clearMemory(void);
+
+/**
+ * Cancel any queued (not yet started) badge downloads and hide the progress
+ * indicator if no downloads remain active. Safe to call when going offline.
+ */
+void RA_Badges_cancelPending(void);
 
 /**
  * Pre-download all badges for the current game's achievements.
@@ -80,6 +87,12 @@ SDL_Surface* RA_Badges_get(const char* badge_name, bool locked);
  *         Caller does NOT own the surface - do not free it.
  */
 SDL_Surface* RA_Badges_getNotificationSize(const char* badge_name, bool locked);
+
+/**
+ * Returns true if at least one badge finished downloading since the last call,
+ * atomically clearing the flag. Used by menus to redraw when on-demand badges arrive.
+ */
+bool RA_Badges_consumeDirty(void);
 
 /**
  * Get the state of a badge (whether it's cached, downloading, etc.)
