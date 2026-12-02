@@ -18,6 +18,7 @@
 // Badge state
 typedef enum {
 	RA_BADGE_STATE_UNKNOWN,     // Badge not yet requested
+	RA_BADGE_STATE_QUEUED,      // Waiting in download queue
 	RA_BADGE_STATE_DOWNLOADING, // Download in progress
 	RA_BADGE_STATE_CACHED,      // Downloaded and cached locally
 	RA_BADGE_STATE_FAILED,      // Download failed
@@ -36,11 +37,17 @@ void RA_Badges_init(void);
 void RA_Badges_quit(void);
 
 /**
- * Clear the in-memory badge surface cache.
+ * Clear the in-memory badge surface cache and cancel any queued downloads.
  * Called when unloading a game to free memory.
  * Does not delete the on-disk cache.
  */
 void RA_Badges_clearMemory(void);
+
+/**
+ * Cancel any queued (not yet started) badge downloads and reset failure state
+ * so badges can be retried once connectivity returns. Safe to call when going offline.
+ */
+void RA_Badges_cancelPending(void);
 
 /**
  * Pre-download all badges for the current game's achievements.
@@ -61,8 +68,8 @@ void RA_Badges_prefetch(const char** badge_names, size_t count);
 void RA_Badges_prefetchOne(const char* badge_name, bool locked);
 
 /**
- * Get a badge surface. Returns cached surface or NULL if not available.
- * Downloads the badge if not cached (returns NULL immediately, call again later).
+ * Get a badge surface. Loads from the on-disk cache immediately if present;
+ * otherwise queues an async download when online and returns NULL until ready.
  * 
  * @param badge_name The badge name (e.g., "00234")
  * @param locked Whether to get the locked version (_lock suffix)
@@ -80,6 +87,12 @@ SDL_Surface* RA_Badges_get(const char* badge_name, bool locked);
  *         Caller does NOT own the surface - do not free it.
  */
 SDL_Surface* RA_Badges_getNotificationSize(const char* badge_name, bool locked);
+
+/**
+ * Returns true if at least one badge finished downloading since the last call,
+ * atomically clearing the flag. Used by menus to redraw when on-demand badges arrive.
+ */
+bool RA_Badges_consumeDirty(void);
 
 /**
  * Get the state of a badge (whether it's cached, downloading, etc.)

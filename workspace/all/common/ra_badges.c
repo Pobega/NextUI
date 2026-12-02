@@ -2,12 +2,12 @@
 #include "ra_log.h"
 
 #include "ra_badges.h"
+#include "ra_offline.h"
 #include "ra_util.h"
 #include "http.h"
 #include "defines.h"
 #include "api.h"
 #include "sdl.h"
-#include "notification.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,8 +23,9 @@
 #define RA_BADGE_BASE_URL "https://media.retroachievements.org/Badge/"
 #define MAX_BADGE_NAME 32
 #define MAX_CACHED_BADGES 2048
-#define MAX_CONCURRENT_DOWNLOADS 8
-#define NOTIFICATION_TIMEOUT_MS 15000
+#define MAX_CONCURRENT_DOWNLOADS 2
+#define MAX_CONSECUTIVE_FAILURES 3
+#define FAILURE_COOLDOWN_MS 30000
 
 /*****************************************************************************
  * Badge cache entry
@@ -33,6 +34,7 @@
 typedef struct {
 	char badge_name[MAX_BADGE_NAME];
 	bool locked;
+	bool disk_checked;
 	RA_BadgeState state;
 	SDL_Surface* surface;
 	SDL_Surface* surface_scaled;  // Pre-scaled for notifications
@@ -54,9 +56,10 @@ typedef struct {
 static BadgeCacheEntry badge_cache[MAX_CACHED_BADGES];
 static int badge_cache_count = 0;
 static SDL_mutex* badge_mutex = NULL;
-static int pending_downloads = 0;
+static int consecutive_failures = 0;
+static uint32_t cooldown_until_ms = 0;
+static SDL_atomic_t badges_dirty = {0};
 static bool initialized = false;
-static uint32_t notification_start_time = 0;
 
 // Download queue for rate limiting
 typedef struct {
@@ -184,11 +187,35 @@ typedef struct {
 static void process_download_queue(void);
 static void badge_download_callback(HTTP_Response* response, void* userdata);
 
+// Returns true while downloads are paused after consecutive failures.
+// Resets automatically once the cooldown window elapses (must hold mutex).
+static bool is_in_cooldown_locked(void) {
+	if (consecutive_failures < MAX_CONSECUTIVE_FAILURES) return false;
+	if ((int32_t)(SDL_GetTicks() - cooldown_until_ms) < 0) return true;
+	consecutive_failures = 0;
+	return false;
+}
+
+// Drain any queued downloads and reset queued/failed entries so they can be
+// retried once connectivity returns or cooldown expires (must hold mutex).
+static void drain_download_queue_locked(void) {
+	download_queue.head = 0;
+	download_queue.tail = 0;
+	download_queue.count = 0;
+
+	for (int i = 0; i < badge_cache_count; i++) {
+		if (badge_cache[i].state == RA_BADGE_STATE_QUEUED ||
+		    badge_cache[i].state == RA_BADGE_STATE_FAILED) {
+			badge_cache[i].state = RA_BADGE_STATE_UNKNOWN;
+		}
+	}
+}
+
 // Queue a download for later processing (must hold mutex)
-static void queue_download(const char* badge_name, bool locked) {
+static bool queue_download(const char* badge_name, bool locked) {
 	if (download_queue.count >= MAX_CACHED_BADGES) {
 		RA_LOG_WARN("Download queue full, dropping badge %s\n", badge_name);
-		return;
+		return false;
 	}
 	
 	QueuedDownload* item = &download_queue.items[download_queue.tail];
@@ -198,23 +225,21 @@ static void queue_download(const char* badge_name, bool locked) {
 	
 	download_queue.tail = (download_queue.tail + 1) % MAX_CACHED_BADGES;
 	download_queue.count++;
+	return true;
 }
 
 // Dequeue and start a download (must hold mutex)
-static bool dequeue_and_start_download(void) {
-	if (download_queue.count == 0) return false;
+static void dequeue_and_start_download(void) {
+	if (download_queue.count == 0) return;
 	
 	QueuedDownload* item = &download_queue.items[download_queue.head];
 	download_queue.head = (download_queue.head + 1) % MAX_CACHED_BADGES;
 	download_queue.count--;
 	
-	// Get entry and check if still needs download
+	// Only start entries that are still queued
 	BadgeCacheEntry* entry = find_or_create_entry(item->badge_name, item->locked);
-	if (!entry) return false;
-	
-	// Skip if already cached (might have been cached while queued)
-	if (entry->state == RA_BADGE_STATE_CACHED) {
-		return false;
+	if (!entry || entry->state != RA_BADGE_STATE_QUEUED) {
+		return;
 	}
 	
 	// Build URL and cache path
@@ -223,15 +248,12 @@ static bool dequeue_and_start_download(void) {
 	RA_Badges_getUrl(item->badge_name, item->locked, url, sizeof(url));
 	RA_Badges_getCachePath(item->badge_name, item->locked, cache_path, sizeof(cache_path));
 	
-	// Check if already cached on disk
-	if (cache_file_exists(cache_path)) {
-		entry->state = RA_BADGE_STATE_CACHED;
-		return false;
-	}
-	
 	// Start download
 	DownloadContext* ctx = (DownloadContext*)malloc(sizeof(DownloadContext));
-	if (!ctx) return false;
+	if (!ctx) {
+		entry->state = RA_BADGE_STATE_UNKNOWN;
+		return;
+	}
 	
 	strncpy(ctx->badge_name, item->badge_name, MAX_BADGE_NAME - 1);
 	ctx->badge_name[MAX_BADGE_NAME - 1] = '\0';
@@ -241,19 +263,19 @@ static bool dequeue_and_start_download(void) {
 	
 	entry->state = RA_BADGE_STATE_DOWNLOADING;
 	download_queue.active++;
-	pending_downloads++;
 	
 	HTTP_getAsync(url, badge_download_callback, ctx);
-	return true;
 }
 
 // Process queued downloads up to the concurrency limit (must hold mutex)
 static void process_download_queue(void) {
+	if (download_queue.count == 0) return;
+	if (RA_Offline_isOffline() || is_in_cooldown_locked()) {
+		drain_download_queue_locked();
+		return;
+	}
 	while (download_queue.active < MAX_CONCURRENT_DOWNLOADS && download_queue.count > 0) {
-		if (!dequeue_and_start_download()) {
-			// Item was skipped (already cached), try next
-			continue;
-		}
+		dequeue_and_start_download();
 	}
 }
 
@@ -282,6 +304,10 @@ static void badge_download_callback(HTTP_Response* response, void* userdata) {
 		surface = load_from_cache(ctx->cache_path);
 		if (surface) {
 			surface_scaled = scale_surface(surface, RA_BADGE_NOTIFY_SIZE);
+		} else {
+			// Reject corrupt or non-image responses (e.g. captive portal HTML)
+			unlink(ctx->cache_path);
+			success = false;
 		}
 	}
 	
@@ -290,9 +316,6 @@ static void badge_download_callback(HTTP_Response* response, void* userdata) {
 	
 	download_queue.active--;
 	if (download_queue.active < 0) download_queue.active = 0;
-	
-	pending_downloads--;
-	if (pending_downloads < 0) pending_downloads = 0;
 	
 	BadgeCacheEntry* entry = find_or_create_entry(ctx->badge_name, ctx->locked);
 	if (entry) {
@@ -310,17 +333,26 @@ static void badge_download_callback(HTTP_Response* response, void* userdata) {
 		if (surface_scaled) SDL_FreeSurface(surface_scaled);
 	}
 	
-	// Start next queued download(s)
-	process_download_queue();
-	
-	// Check if we should hide the notification
-	// Hide when all downloads complete, or when notification timeout is reached
-	uint32_t elapsed = SDL_GetTicks() - notification_start_time;
-	if (pending_downloads == 0 && download_queue.count == 0) {
-		Notification_hideProgressIndicator();
-	} else if (elapsed >= NOTIFICATION_TIMEOUT_MS) {
-		// Force hide after notification timeout elapses, even if downloads aren't complete
-		Notification_hideProgressIndicator();
+	if (success) {
+		consecutive_failures = 0;
+		SDL_AtomicSet(&badges_dirty, 1);
+	} else if (!RA_Offline_isOffline()) {
+		consecutive_failures++;
+		if (consecutive_failures == MAX_CONSECUTIVE_FAILURES) {
+			cooldown_until_ms = SDL_GetTicks() + FAILURE_COOLDOWN_MS;
+		}
+	}
+
+	if (RA_Offline_isOffline() || is_in_cooldown_locked()) {
+		if (download_queue.count > 0) {
+			RA_LOG_WARN("Aborting %d remaining badge download(s) (%s)\n",
+			            download_queue.count,
+			            RA_Offline_isOffline() ? "offline" : "consecutive failures");
+		}
+		drain_download_queue_locked();
+	} else {
+		// Start next queued download(s)
+		process_download_queue();
 	}
 	
 	if (badge_mutex) SDL_UnlockMutex(badge_mutex);
@@ -331,29 +363,34 @@ static void badge_download_callback(HTTP_Response* response, void* userdata) {
 	free(ctx);
 }
 
-// Request a badge download - queues if at concurrency limit
-static void start_download(const char* badge_name, bool locked) {
-	if (!initialized) return;
-	
-	BadgeCacheEntry* entry = find_or_create_entry(badge_name, locked);
+// Check disk cache once, then queue a download if online (must hold mutex)
+static void request_badge_locked(BadgeCacheEntry* entry) {
 	if (!entry) return;
 	
-	// Check if already downloading or cached
-	if (entry->state == RA_BADGE_STATE_DOWNLOADING ||
+	if (entry->state == RA_BADGE_STATE_QUEUED ||
+	    entry->state == RA_BADGE_STATE_DOWNLOADING ||
 	    entry->state == RA_BADGE_STATE_CACHED) {
 		return;
 	}
 	
-	// Check if already cached on disk
-	char cache_path[MAX_PATH];
-	RA_Badges_getCachePath(badge_name, locked, cache_path, sizeof(cache_path));
-	if (cache_file_exists(cache_path)) {
-		entry->state = RA_BADGE_STATE_CACHED;
+	if (!entry->disk_checked) {
+		char cache_path[MAX_PATH];
+		RA_Badges_getCachePath(entry->badge_name, entry->locked, cache_path, sizeof(cache_path));
+		entry->disk_checked = true;
+		if (cache_file_exists(cache_path)) {
+			entry->state = RA_BADGE_STATE_CACHED;
+			return;
+		}
+	}
+
+	// Never start network downloads while offline or in failure cooldown
+	if (RA_Offline_isOffline() || is_in_cooldown_locked()) {
 		return;
 	}
 	
-	// Queue the download - state will be set when download actually starts
-	queue_download(badge_name, locked);
+	if (queue_download(entry->badge_name, entry->locked)) {
+		entry->state = RA_BADGE_STATE_QUEUED;
+	}
 }
 
 /*****************************************************************************
@@ -365,7 +402,9 @@ void RA_Badges_init(void) {
 	
 	badge_mutex = SDL_CreateMutex();
 	badge_cache_count = 0;
-	pending_downloads = 0;
+	consecutive_failures = 0;
+	cooldown_until_ms = 0;
+	SDL_AtomicSet(&badges_dirty, 0);
 	download_queue.head = 0;
 	download_queue.tail = 0;
 	download_queue.count = 0;
@@ -394,6 +433,10 @@ void RA_Badges_clearMemory(void) {
 	if (!initialized) return;
 	
 	if (badge_mutex) SDL_LockMutex(badge_mutex);
+
+	drain_download_queue_locked();
+	consecutive_failures = 0;
+	SDL_AtomicSet(&badges_dirty, 0);
 	
 	for (int i = 0; i < badge_cache_count; i++) {
 		if (badge_cache[i].surface) {
@@ -410,28 +453,31 @@ void RA_Badges_clearMemory(void) {
 	if (badge_mutex) SDL_UnlockMutex(badge_mutex);
 }
 
+void RA_Badges_cancelPending(void) {
+	if (!initialized) return;
+
+	if (badge_mutex) SDL_LockMutex(badge_mutex);
+	drain_download_queue_locked();
+	consecutive_failures = 0;
+	if (badge_mutex) SDL_UnlockMutex(badge_mutex);
+}
+
 void RA_Badges_prefetch(const char** badge_names, size_t count) {
 	if (!initialized) return;
 	
 	if (badge_mutex) SDL_LockMutex(badge_mutex);
+
+	consecutive_failures = 0;
 	
 	for (size_t i = 0; i < count; i++) {
 		if (badge_names[i] && badge_names[i][0]) {
-			// Queue both locked and unlocked versions
-			start_download(badge_names[i], false);
-			start_download(badge_names[i], true);
+			// Queue both locked and unlocked versions (disk hits still cache offline)
+			request_badge_locked(find_or_create_entry(badge_names[i], false));
+			request_badge_locked(find_or_create_entry(badge_names[i], true));
 		}
 	}
 	
-	// Show progress indicator if downloads were queued
-	if (download_queue.count > 0) {
-		Notification_setProgressIndicatorPersistent(true);
-		Notification_showProgressIndicator("Loading achievement badges...", "", NULL);
-		notification_start_time = SDL_GetTicks();
-		
-		// Start processing the queue (up to MAX_CONCURRENT_DOWNLOADS)
-		process_download_queue();
-	}
+	process_download_queue();
 	
 	if (badge_mutex) SDL_UnlockMutex(badge_mutex);
 }
@@ -440,12 +486,12 @@ void RA_Badges_prefetchOne(const char* badge_name, bool locked) {
 	if (!initialized || !badge_name || !badge_name[0]) return;
 	
 	if (badge_mutex) SDL_LockMutex(badge_mutex);
-	start_download(badge_name, locked);
+	request_badge_locked(find_or_create_entry(badge_name, locked));
 	process_download_queue();
 	if (badge_mutex) SDL_UnlockMutex(badge_mutex);
 }
 
-SDL_Surface* RA_Badges_get(const char* badge_name, bool locked) {
+static SDL_Surface* get_badge_surface(const char* badge_name, bool locked, bool notification_size) {
 	if (!initialized || !badge_name || !badge_name[0]) return NULL;
 	
 	if (badge_mutex) SDL_LockMutex(badge_mutex);
@@ -454,11 +500,16 @@ SDL_Surface* RA_Badges_get(const char* badge_name, bool locked) {
 	SDL_Surface* result = NULL;
 	
 	if (entry) {
+		if (entry->state == RA_BADGE_STATE_UNKNOWN) {
+			request_badge_locked(entry);
+			process_download_queue();
+		}
+
 		if (entry->state == RA_BADGE_STATE_CACHED) {
-			if (!entry->surface) {
+			bool need_load = notification_size ? (!entry->surface_scaled) : (!entry->surface);
+			if (need_load) {
 				// Release mutex during disk I/O so we don't stall other threads.
-				// Re-check entry->surface after re-acquiring in case another thread
-				// raced us and loaded it first.
+				// Re-check entry after re-acquiring in case another thread raced us.
 				char cache_path[MAX_PATH];
 				RA_Badges_getCachePath(badge_name, locked, cache_path, sizeof(cache_path));
 				if (badge_mutex) SDL_UnlockMutex(badge_mutex);
@@ -466,23 +517,25 @@ SDL_Surface* RA_Badges_get(const char* badge_name, bool locked) {
 				SDL_Surface* surface = load_from_cache(cache_path);
 				SDL_Surface* surface_scaled = surface
 					? scale_surface(surface, RA_BADGE_NOTIFY_SIZE) : NULL;
+				if (!surface) {
+					unlink(cache_path);
+				}
 
 				if (badge_mutex) SDL_LockMutex(badge_mutex);
 				// Re-find entry: cache may have been modified while mutex was dropped
 				entry = find_or_create_entry(badge_name, locked);
-				if (entry && !entry->surface) {
+				if (!surface) {
+					if (entry && !entry->surface) entry->state = RA_BADGE_STATE_FAILED;
+				} else if (entry && !entry->surface && !entry->surface_scaled) {
 					entry->surface        = surface;
 					entry->surface_scaled = surface_scaled;
 				} else {
 					// Lost the race — discard what we loaded
-					if (surface)        SDL_FreeSurface(surface);
+					SDL_FreeSurface(surface);
 					if (surface_scaled) SDL_FreeSurface(surface_scaled);
 				}
 			}
-			result = entry ? entry->surface : NULL;
-		} else if (entry->state == RA_BADGE_STATE_UNKNOWN) {
-			// Trigger download
-			start_download(badge_name, locked);
+			result = entry ? (notification_size ? entry->surface_scaled : entry->surface) : NULL;
 		}
 	}
 	
@@ -491,46 +544,16 @@ SDL_Surface* RA_Badges_get(const char* badge_name, bool locked) {
 	return result;
 }
 
+SDL_Surface* RA_Badges_get(const char* badge_name, bool locked) {
+	return get_badge_surface(badge_name, locked, false);
+}
+
 SDL_Surface* RA_Badges_getNotificationSize(const char* badge_name, bool locked) {
-	if (!initialized || !badge_name || !badge_name[0]) return NULL;
-	
-	if (badge_mutex) SDL_LockMutex(badge_mutex);
-	
-	BadgeCacheEntry* entry = find_or_create_entry(badge_name, locked);
-	SDL_Surface* result = NULL;
-	
-	if (entry) {
-		if (entry->state == RA_BADGE_STATE_CACHED) {
-			if (!entry->surface_scaled) {
-				// Release mutex during disk I/O so we don't stall other threads.
-				char cache_path[MAX_PATH];
-				RA_Badges_getCachePath(badge_name, locked, cache_path, sizeof(cache_path));
-				if (badge_mutex) SDL_UnlockMutex(badge_mutex);
+	return get_badge_surface(badge_name, locked, true);
+}
 
-				SDL_Surface* surface = load_from_cache(cache_path);
-				SDL_Surface* surface_scaled = surface
-					? scale_surface(surface, RA_BADGE_NOTIFY_SIZE) : NULL;
-
-				if (badge_mutex) SDL_LockMutex(badge_mutex);
-				entry = find_or_create_entry(badge_name, locked);
-				if (entry && !entry->surface_scaled) {
-					entry->surface        = surface;
-					entry->surface_scaled = surface_scaled;
-				} else {
-					if (surface)        SDL_FreeSurface(surface);
-					if (surface_scaled) SDL_FreeSurface(surface_scaled);
-				}
-			}
-			result = entry ? entry->surface_scaled : NULL;
-		} else if (entry->state == RA_BADGE_STATE_UNKNOWN) {
-			// Trigger download
-			start_download(badge_name, locked);
-		}
-	}
-	
-	if (badge_mutex) SDL_UnlockMutex(badge_mutex);
-	
-	return result;
+bool RA_Badges_consumeDirty(void) {
+	return SDL_AtomicSet(&badges_dirty, 0) != 0;
 }
 
 RA_BadgeState RA_Badges_getState(const char* badge_name, bool locked) {
