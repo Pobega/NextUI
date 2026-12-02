@@ -10,12 +10,21 @@
 #include "sdl.h"
 #include "notification.h"
 
+#include <ctype.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <errno.h>
 #include <unistd.h>
+
+extern char** environ;
 
 /*****************************************************************************
  * Constants
@@ -26,6 +35,15 @@
 #define MAX_CACHED_BADGES 2048
 #define MAX_CONCURRENT_DOWNLOADS 2
 #define MAX_CONSECUTIVE_FAILURES 3
+#define PREFETCH_BATCH_SIZE 8
+#define PREFETCH_BATCH_YIELD_MS 250
+#define PREFETCH_BOOT_GRACE_MS 2000
+#define PREFETCH_GRACE_POLL_MS 200
+#define PREFETCH_NICE_DELTA 19
+#define PREFETCH_CURL_RATE_LIMIT "128K"
+#define IOPRIO_WHO_PROCESS_ID 1
+#define IOPRIO_CLASS_IDLE_SHIFT 13
+#define IOPRIO_CLASS_IDLE_VAL (3 << IOPRIO_CLASS_IDLE_SHIFT)
 #define NOTIFICATION_TIMEOUT_MS 15000
 
 /*****************************************************************************
@@ -60,6 +78,8 @@ static SDL_mutex* badge_mutex = NULL;
 static int pending_downloads = 0;
 static int consecutive_failures = 0;
 static SDL_atomic_t badges_dirty = {0};
+static int prefetch_generation = 0;
+static pid_t prefetch_curl_pid = 0;
 static bool initialized = false;
 static uint32_t notification_start_time = 0;
 
@@ -426,6 +446,336 @@ static void start_download(const char* badge_name, bool locked) {
  * Public API
  *****************************************************************************/
 
+static bool is_safe_badge_name(const char* name) {
+	if (!name || !name[0]) return false;
+	for (const char* p = name; *p; p++) {
+		unsigned char c = (unsigned char)*p;
+		if (!(isalnum(c) || c == '_' || c == '-')) {
+			return false;
+		}
+	}
+	return true;
+}
+
+// Cancel any active or pending background prefetch thread (must hold mutex).
+static void cancel_prefetch_locked(void) {
+	prefetch_generation++;
+	if (prefetch_curl_pid > 0) {
+		kill(prefetch_curl_pid, SIGTERM);
+	}
+}
+
+typedef struct {
+	int generation;
+	size_t count;
+	char (*names)[MAX_BADGE_NAME];
+} PrefetchJob;
+
+static bool prefetch_is_cancelled(int gen) {
+	if (RA_Offline_isOffline()) return true;
+	bool cancelled = false;
+	if (badge_mutex) SDL_LockMutex(badge_mutex);
+	cancelled = (!initialized || prefetch_generation != gen);
+	if (badge_mutex) SDL_UnlockMutex(badge_mutex);
+	return cancelled;
+}
+
+static bool write_curl_cfg_escaped(FILE* f, const char* str) {
+	for (const char* p = str; *p; p++) {
+		if (*p == '\n' || *p == '\r') return false;
+		if (*p == '"' || *p == '\\') {
+			if (fputc('\\', f) == EOF) return false;
+		}
+		if (fputc(*p, f) == EOF) return false;
+	}
+	return true;
+}
+
+static size_t run_prefetch_curl_batch(const char (*batch_names)[MAX_BADGE_NAME],
+                                      size_t batch_count, int gen,
+                                      int* io_consec_failures) {
+	char cfg_path[128];
+	snprintf(cfg_path, sizeof(cfg_path), "/tmp/ra_badge_prefetch_%d_%d.cfg",
+	         (int)getpid(), gen);
+
+	FILE* cfg = fopen(cfg_path, "wb");
+	if (!cfg) return 0;
+
+	char tmp_paths[PREFETCH_BATCH_SIZE][MAX_PATH + 8];
+	char dest_paths[PREFETCH_BATCH_SIZE][MAX_PATH];
+	size_t valid_count = 0;
+	size_t valid_idx[PREFETCH_BATCH_SIZE];
+
+	for (size_t i = 0; i < batch_count && valid_count < PREFETCH_BATCH_SIZE; i++) {
+		char url[512];
+		RA_Badges_getUrl(batch_names[i], false, url, sizeof(url));
+		RA_Badges_getCachePath(batch_names[i], false, dest_paths[valid_count],
+		                       sizeof(dest_paths[valid_count]));
+		int tn = snprintf(tmp_paths[valid_count], sizeof(tmp_paths[valid_count]),
+		                  "%s.tmp", dest_paths[valid_count]);
+		if (tn < 0 || (size_t)tn >= sizeof(tmp_paths[valid_count])) continue;
+
+		if (fputs("url = \"", cfg) == EOF ||
+		    !write_curl_cfg_escaped(cfg, url) ||
+		    fputs("\"\noutput = \"", cfg) == EOF ||
+		    !write_curl_cfg_escaped(cfg, tmp_paths[valid_count]) ||
+		    fputs("\"\n", cfg) == EOF) {
+			break;
+		}
+		valid_idx[valid_count] = i;
+		valid_count++;
+	}
+	fclose(cfg);
+
+	if (valid_count == 0) {
+		unlink(cfg_path);
+		return 0;
+	}
+
+	int pipefd[2];
+	if (pipe(pipefd) != 0) {
+		unlink(cfg_path);
+		return 0;
+	}
+
+	char user_agent[256];
+	HTTP_getUserAgent(user_agent, sizeof(user_agent));
+
+	posix_spawn_file_actions_t actions;
+	posix_spawn_file_actions_init(&actions);
+	posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+	posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
+	posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+	posix_spawn_file_actions_addclose(&actions, pipefd[0]);
+	posix_spawn_file_actions_addclose(&actions, pipefd[1]);
+
+	char* argv[] = {
+		"curl",
+		"--silent",
+		"--insecure",
+		"--location",
+		"--fail",
+		"--limit-rate", PREFETCH_CURL_RATE_LIMIT,
+		"--connect-timeout", "10",
+		"--max-time", "30",
+		"-A", user_agent,
+		"--write-out", "%{http_code}\t%{exitcode}\n",
+		"--config", cfg_path,
+		NULL
+	};
+
+	pid_t child_pid = 0;
+	int spawn_rc = posix_spawnp(&child_pid, "curl", &actions, NULL, argv, environ);
+	posix_spawn_file_actions_destroy(&actions);
+	close(pipefd[1]);
+
+	if (spawn_rc != 0) {
+		close(pipefd[0]);
+		unlink(cfg_path);
+		for (size_t i = 0; i < valid_count; i++) {
+			unlink(tmp_paths[i]);
+		}
+		return 0;
+	}
+
+	if (badge_mutex) SDL_LockMutex(badge_mutex);
+	if (!initialized || prefetch_generation != gen) {
+		kill(child_pid, SIGTERM);
+	} else {
+		prefetch_curl_pid = child_pid;
+	}
+	if (badge_mutex) SDL_UnlockMutex(badge_mutex);
+
+	FILE* out_fp = fdopen(pipefd[0], "r");
+	int http_codes[PREFETCH_BATCH_SIZE];
+	int exit_codes[PREFETCH_BATCH_SIZE];
+	for (size_t i = 0; i < valid_count; i++) {
+		http_codes[i] = -1;
+		exit_codes[i] = -1;
+	}
+
+	if (out_fp) {
+		char line[128];
+		size_t line_idx = 0;
+		while (line_idx < valid_count && fgets(line, sizeof(line), out_fp)) {
+			int hc = -1;
+			int ec = -1;
+			if (sscanf(line, "%d\t%d", &hc, &ec) == 2) {
+				http_codes[line_idx] = hc;
+				exit_codes[line_idx] = ec;
+			}
+			line_idx++;
+		}
+		fclose(out_fp);
+	} else {
+		close(pipefd[0]);
+	}
+
+	if (badge_mutex) SDL_LockMutex(badge_mutex);
+	if (prefetch_curl_pid == child_pid) {
+		prefetch_curl_pid = 0;
+	}
+	if (badge_mutex) SDL_UnlockMutex(badge_mutex);
+
+	int status = 0;
+	while (waitpid(child_pid, &status, 0) == -1 && errno == EINTR) {}
+	unlink(cfg_path);
+
+	size_t succeeded = 0;
+	for (size_t i = 0; i < valid_count; i++) {
+		struct stat st;
+		bool ok = (http_codes[i] == 200 && exit_codes[i] == 0 &&
+		           stat(tmp_paths[i], &st) == 0 && st.st_size > 0 &&
+		           rename(tmp_paths[i], dest_paths[i]) == 0);
+		if (ok) {
+			succeeded++;
+			*io_consec_failures = 0;
+			if (badge_mutex) SDL_LockMutex(badge_mutex);
+			if (initialized && prefetch_generation == gen) {
+				BadgeCacheEntry* entry = find_or_create_entry(batch_names[valid_idx[i]], false);
+				if (entry) {
+					entry->disk_checked = true;
+					entry->state = RA_BADGE_STATE_CACHED;
+				}
+			}
+			if (badge_mutex) SDL_UnlockMutex(badge_mutex);
+		} else {
+			unlink(tmp_paths[i]);
+			(*io_consec_failures)++;
+		}
+	}
+
+	if (succeeded > 0) {
+		SDL_AtomicSet(&badges_dirty, 1);
+	}
+	return succeeded;
+}
+
+typedef struct {
+	char** names;
+	size_t count;
+	size_t cap;
+} DiskBadgeSet;
+
+static int cmp_str_ptr(const void* a, const void* b) {
+	const char* sa = *(const char* const*)a;
+	const char* sb = *(const char* const*)b;
+	return strcmp(sa, sb);
+}
+
+static void disk_badge_set_load(DiskBadgeSet* set) {
+	memset(set, 0, sizeof(*set));
+	DIR* dir = opendir(RA_BADGE_CACHE_DIR);
+	if (!dir) return;
+
+	struct dirent* ent;
+	while ((ent = readdir(dir)) != NULL) {
+		if (ent->d_name[0] == '.') continue;
+		size_t nlen = strlen(ent->d_name);
+		if (nlen <= 4 || strcmp(ent->d_name + nlen - 4, ".png") != 0) continue;
+		if (set->count == set->cap) {
+			size_t next_cap = set->cap ? (set->cap * 2) : 256;
+			char** grown = (char**)realloc(set->names, next_cap * sizeof(char*));
+			if (!grown) break;
+			set->names = grown;
+			set->cap = next_cap;
+		}
+		char* copy = strdup(ent->d_name);
+		if (!copy) break;
+		set->names[set->count++] = copy;
+	}
+	closedir(dir);
+
+	if (set->count > 1) {
+		qsort(set->names, set->count, sizeof(char*), cmp_str_ptr);
+	}
+}
+
+static bool disk_badge_set_contains(const DiskBadgeSet* set, const char* badge_name) {
+	if (set->count == 0) return false;
+	char filename[MAX_BADGE_NAME + 8];
+	snprintf(filename, sizeof(filename), "%s.png", badge_name);
+	const char* key = filename;
+	return bsearch(&key, set->names, set->count, sizeof(char*), cmp_str_ptr) != NULL;
+}
+
+static void disk_badge_set_free(DiskBadgeSet* set) {
+	for (size_t i = 0; i < set->count; i++) {
+		free(set->names[i]);
+	}
+	free(set->names);
+	memset(set, 0, sizeof(*set));
+}
+
+static int badge_prefetch_thread(void* data) {
+	PrefetchJob* job = (PrefetchJob*)data;
+	int gen = job->generation;
+
+	// Run at lowest CPU priority and idle-only I/O priority (inherited by curl)
+	// so SD card reads and emulation frames always take precedence.
+	if (nice(PREFETCH_NICE_DELTA) == -1) {
+		// Non-fatal if nice fails
+	}
+#ifdef SYS_ioprio_set
+	(void)syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS_ID, 0, IOPRIO_CLASS_IDLE_VAL);
+#endif
+
+	// Let ROM boot and title screen settle before touching SD I/O
+	for (int waited = 0; waited < PREFETCH_BOOT_GRACE_MS; waited += PREFETCH_GRACE_POLL_MS) {
+		if (prefetch_is_cancelled(gen)) {
+			free(job->names);
+			free(job);
+			return 0;
+		}
+		SDL_Delay(PREFETCH_GRACE_POLL_MS);
+	}
+
+	// Single readdir() snapshot avoids O(N^2) per-badge stat() scans on exFAT
+	DiskBadgeSet on_disk;
+	disk_badge_set_load(&on_disk);
+
+	char batch[PREFETCH_BATCH_SIZE][MAX_BADGE_NAME];
+	size_t batch_count = 0;
+	size_t total_downloaded = 0;
+	int consec_failures = 0;
+
+	for (size_t i = 0; i < job->count; i++) {
+		if (prefetch_is_cancelled(gen)) break;
+
+		const char* name = job->names[i];
+		if (!is_safe_badge_name(name)) continue;
+		if (disk_badge_set_contains(&on_disk, name)) continue;
+
+		strncpy(batch[batch_count], name, MAX_BADGE_NAME - 1);
+		batch[batch_count][MAX_BADGE_NAME - 1] = '\0';
+		batch_count++;
+
+		if (batch_count == PREFETCH_BATCH_SIZE) {
+			total_downloaded += run_prefetch_curl_batch(batch, batch_count, gen, &consec_failures);
+			batch_count = 0;
+			if (consec_failures >= MAX_CONSECUTIVE_FAILURES || prefetch_is_cancelled(gen)) {
+				break;
+			}
+			SDL_Delay(PREFETCH_BATCH_YIELD_MS);
+		}
+	}
+
+	if (batch_count > 0 && consec_failures < MAX_CONSECUTIVE_FAILURES && !prefetch_is_cancelled(gen)) {
+		total_downloaded += run_prefetch_curl_batch(batch, batch_count, gen, &consec_failures);
+	}
+
+	if (total_downloaded > 0) {
+		RA_LOG_DEBUG("Background badge prefetch cached %zu unlocked badge(s)\n", total_downloaded);
+	} else if (consec_failures >= MAX_CONSECUTIVE_FAILURES) {
+		RA_LOG_WARN("Background badge prefetch aborted after %d consecutive failures\n", consec_failures);
+	}
+
+	disk_badge_set_free(&on_disk);
+	free(job->names);
+	free(job);
+	return 0;
+}
+
 void RA_Badges_init(void) {
 	if (initialized) return;
 	
@@ -433,6 +783,8 @@ void RA_Badges_init(void) {
 	badge_cache_count = 0;
 	pending_downloads = 0;
 	consecutive_failures = 0;
+	prefetch_generation = 0;
+	prefetch_curl_pid = 0;
 	SDL_AtomicSet(&badges_dirty, 0);
 	download_queue.head = 0;
 	download_queue.tail = 0;
@@ -463,6 +815,7 @@ void RA_Badges_clearMemory(void) {
 	
 	if (badge_mutex) SDL_LockMutex(badge_mutex);
 
+	cancel_prefetch_locked();
 	drain_download_queue_locked();
 	consecutive_failures = 0;
 	SDL_AtomicSet(&badges_dirty, 0);
@@ -486,36 +839,61 @@ void RA_Badges_cancelPending(void) {
 	if (!initialized) return;
 
 	if (badge_mutex) SDL_LockMutex(badge_mutex);
+	cancel_prefetch_locked();
 	drain_download_queue_locked();
+	consecutive_failures = 0;
 	if (badge_mutex) SDL_UnlockMutex(badge_mutex);
 }
 
 void RA_Badges_prefetch(const char** badge_names, size_t count) {
-	if (!initialized) return;
-	
-	if (badge_mutex) SDL_LockMutex(badge_mutex);
+	if (!initialized || !badge_names || count == 0 || RA_Offline_isOffline()) return;
 
-	consecutive_failures = 0;
-	
+	// Copy unique badge names on the caller thread without doing any disk I/O
+	// or spawning curl here; the low-priority worker handles everything else.
+	PrefetchJob* job = (PrefetchJob*)calloc(1, sizeof(PrefetchJob));
+	if (!job) return;
+	job->names = (char (*)[MAX_BADGE_NAME])calloc(count, MAX_BADGE_NAME);
+	if (!job->names) {
+		free(job);
+		return;
+	}
+
+	size_t unique_count = 0;
 	for (size_t i = 0; i < count; i++) {
-		if (badge_names[i] && badge_names[i][0]) {
-			// Queue both locked and unlocked versions (disk hits still cache offline)
-			start_download(badge_names[i], false);
-			start_download(badge_names[i], true);
+		if (!badge_names[i] || !badge_names[i][0]) continue;
+		bool dup = false;
+		for (size_t j = 0; j < unique_count; j++) {
+			if (strcmp(job->names[j], badge_names[i]) == 0) {
+				dup = true;
+				break;
+			}
+		}
+		if (!dup) {
+			strncpy(job->names[unique_count], badge_names[i], MAX_BADGE_NAME - 1);
+			job->names[unique_count][MAX_BADGE_NAME - 1] = '\0';
+			unique_count++;
 		}
 	}
-	
-	// Show progress indicator if downloads were queued
-	if (download_queue.count > 0) {
-		Notification_setProgressIndicatorPersistent(true);
-		Notification_showProgressIndicator("Loading achievement badges...", "", NULL);
-		notification_start_time = SDL_GetTicks();
-		
-		// Start processing the queue (up to MAX_CONCURRENT_DOWNLOADS)
-		process_download_queue();
+
+	if (unique_count == 0) {
+		free(job->names);
+		free(job);
+		return;
 	}
-	
+	job->count = unique_count;
+
+	if (badge_mutex) SDL_LockMutex(badge_mutex);
+	cancel_prefetch_locked();
+	job->generation = prefetch_generation;
 	if (badge_mutex) SDL_UnlockMutex(badge_mutex);
+
+	SDL_Thread* thread = SDL_CreateThread(badge_prefetch_thread, "RABadgePrefetch", job);
+	if (!thread) {
+		free(job->names);
+		free(job);
+		return;
+	}
+	SDL_DetachThread(thread);
 }
 
 void RA_Badges_prefetchOne(const char* badge_name, bool locked) {

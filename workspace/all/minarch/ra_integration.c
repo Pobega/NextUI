@@ -183,6 +183,7 @@ static uint32_t ra_sync_game_id = 0;
 static bool ra_deferred_offline_notification = false; /* show "Offline" toast when Notification_init is ready */
 static bool ra_deferred_sync_pending = false;         /* sync should start when game is loaded */
 static bool ra_user_saw_offline = false;              /* user has seen the "Offline" notification */
+static bool ra_badges_prefetched_for_game = false;    /* unlocked badge prefetch started for loaded game */
 static bool ra_sync_apply_pending = false;            /* sync results waiting to be applied */
 static uint32_t ra_sync_apply_ids[RA_EVQ_MAX_SYNC_IDS];
 static uint32_t ra_sync_apply_timestamps[RA_EVQ_MAX_SYNC_IDS];
@@ -1411,6 +1412,7 @@ static void ra_event_handler(const rc_client_event_t* event, rc_client_t* client
 		RA_LOG_WARN("[CONNECTIVITY] DISCONNECTED — switching to offline mode "
 		            "(time_now=%lld)\n", (long long)time(NULL));
 		RA_Offline_setOffline(true);
+		ra_badges_prefetched_for_game = false;
 		RA_Badges_cancelPending();
 		// Force softcore when offline
 		rc_client_set_hardcore_enabled(client, 0);
@@ -1521,6 +1523,53 @@ static void ra_login_callback(int result, const char* error_message,
 			}
 		}
 	}
+}
+
+/*****************************************************************************
+ * Helper: Start gentle background prefetch of unlocked badges when online
+ *****************************************************************************/
+static void ra_prefetch_badges(rc_client_t* client) {
+	if (!client || ra_badges_prefetched_for_game || ra_get_conn_state() != CONN_ONLINE) {
+		return;
+	}
+	ra_badges_prefetched_for_game = true;
+
+	rc_client_achievement_list_t* list = rc_client_create_achievement_list(client,
+		RC_CLIENT_ACHIEVEMENT_CATEGORY_CORE_AND_UNOFFICIAL,
+		RC_CLIENT_ACHIEVEMENT_LIST_GROUPING_LOCK_STATE);
+	if (!list) {
+		return;
+	}
+
+	int badge_count = 0;
+	for (uint32_t b = 0; b < list->num_buckets; b++) {
+		badge_count += list->buckets[b].num_achievements;
+	}
+	if (badge_count == 0) {
+		rc_client_destroy_achievement_list(list);
+		return;
+	}
+
+	const char** badge_names = (const char**)malloc((size_t)badge_count * sizeof(const char*));
+	if (!badge_names) {
+		rc_client_destroy_achievement_list(list);
+		return;
+	}
+
+	int idx = 0;
+	for (uint32_t b = 0; b < list->num_buckets; b++) {
+		for (uint32_t a = 0; a < list->buckets[b].num_achievements; a++) {
+			const rc_client_achievement_t* ach = list->buckets[b].achievements[a];
+			if (ach->badge_name[0] != '\0') {
+				badge_names[idx++] = ach->badge_name;
+			}
+		}
+	}
+
+	RA_Badges_prefetch(badge_names, (size_t)idx);
+
+	free(badge_names);
+	rc_client_destroy_achievement_list(list);
 }
 
 /*****************************************************************************
@@ -1946,10 +1995,13 @@ static void ra_game_loaded_callback(int result, const char* error_message,
 			// Refresh pending offline unlock cache (for UI display)
 			RA_Offline_refreshPendingCache();
 			
-			// Initialize badge cache; badges load lazily on demand (from disk cache
-			// when available, or via throttled background fetch when online in menus
-			// / on unlock) so ROM boot never spawns hundreds of curl processes.
+			// Initialize badge cache and start gentle background prefetch of unlocked
+			// badges when online (runs on a low-priority worker thread via keep-alive
+			// curl batches so ROM boot and gameplay never block).
 			RA_Badges_init();
+			if (ra_get_conn_state() == CONN_ONLINE) {
+				ra_prefetch_badges(client);
+			}
 			
 			// Show achievement summary (includes offline unlock augmentation
 			// and filtered achievement hiding)
@@ -2433,6 +2485,7 @@ void RA_unloadGame(void) {
 		ra_game_hash[0] = '\0';
 		
 		// Clear badge cache memory (keeps disk cache)
+		ra_badges_prefetched_for_game = false;
 		RA_Badges_clearMemory();
 		
 		// Clean up memory regions for this game
@@ -2599,6 +2652,7 @@ static void ra_process_deferred_flags(void) {
 			ra_deferred_sync_pending = false;
 			const rc_client_game_t* g = rc_client_get_game_info(ra_client);
 			ra_start_offline_sync(g ? g->id : 0);
+			ra_prefetch_badges(ra_client);
 		}
 		// else: stays pending until game loads
 	}
@@ -2702,6 +2756,7 @@ static void ra_process_deferred_flags(void) {
 				RA_LOG_WARN("[WIFI_POLL] WiFi connection lost — "
 				            "switching to offline mode\n");
 				RA_Offline_setOffline(true);
+				ra_badges_prefetched_for_game = false;
 				RA_Badges_cancelPending();
 				ra_user_saw_offline = true;
 				ra_start_connectivity_probe();
